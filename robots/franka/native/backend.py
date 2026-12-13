@@ -340,8 +340,8 @@ class NativeBackend:
                 goal_rot = Rotation.from_euler("xyz", rotation) * start_rot
             else:
                 goal_rot = start_rot
+            holding_object = status.get("gOBJ") == 2
             if has_rotation:
-                holding_object = status.get("gOBJ") == 2
                 allow_flip = (
                     not holding_object
                     if allow_symmetry_flip is None
@@ -358,10 +358,14 @@ class NativeBackend:
                 )
                 goal[:3, :3] = goal_rot.as_matrix()
             self.check_workspace(goal, check_rotation=has_rotation)
+            ee_cmd = goal @ np.linalg.inv(ee_tcp)
             try:
-                final = self.arm.move_ee_motion(
-                    goal @ np.linalg.inv(ee_tcp), DEFAULT_DURATION_S
-                )
+                try:
+                    final = self.arm.move_ee_motion(
+                        ee_cmd, DEFAULT_DURATION_S, holding=holding_object
+                    )
+                except TypeError:
+                    final = self.arm.move_ee_motion(ee_cmd, DEFAULT_DURATION_S)
             except ObserverStop:
                 return {"ok": False, "aborted": True, "status": "aborted"}
             except Exception as exc:

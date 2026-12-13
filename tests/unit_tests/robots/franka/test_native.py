@@ -797,3 +797,56 @@ def test_observer_stop_dynamics_and_reset_fault_recovery(monkeypatch):
     assert env.reset()["ok"] is True
     assert env._motion_fault is None
     assert env.move_delta([0.01, 0, 0])["ok"] is True
+
+
+def test_decoupled_vel_acc_jerk_and_holding_dynamics():
+    from robots.franka.native import cartesian
+
+    captured = []
+
+    class FakeFranky3:
+        RobotMode = SimpleNamespace(Idle="idle", Move="move")
+        ReferenceType = SimpleNamespace(Absolute="abs")
+
+        @staticmethod
+        def RelativeDynamicsFactor(vel, acc, jerk):
+            captured.append((vel, acc, jerk))
+            return (vel, acc, jerk)
+
+        @staticmethod
+        def Affine(mat):
+            return mat
+
+        @staticmethod
+        def RobotPose(aff):
+            return aff
+
+        @staticmethod
+        def CartesianState(pose):
+            return pose
+
+        @staticmethod
+        def CartesianMotion(state, ref, dyn):
+            return ("move", dyn)
+
+        @staticmethod
+        def CartesianStopMotion(dyn):
+            return ("stop", dyn)
+
+    raw = SimpleNamespace(robot_mode="idle", dq=[0] * 7)
+    robot = SimpleNamespace(
+        state=raw,
+        is_in_control=False,
+        move=lambda cmd, asynchronous: None,
+        join_motion=lambda timeout=None: True,
+    )
+    arm = SimpleNamespace(_franky=FakeFranky3, _robot=robot)
+
+    cartesian.move_cartesian(arm, np.eye(4), 5.0, lambda _: None, holding=False)
+    empty_vel, empty_acc, empty_jerk = captured[0]
+    assert empty_acc < empty_vel and empty_jerk < empty_acc
+
+    captured.clear()
+    cartesian.move_cartesian(arm, np.eye(4), 5.0, lambda _: None, holding=True)
+    hold_vel, hold_acc, hold_jerk = captured[0]
+    assert hold_vel < empty_vel and hold_acc < empty_acc and hold_jerk < empty_jerk

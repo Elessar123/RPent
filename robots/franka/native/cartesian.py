@@ -27,6 +27,11 @@ import numpy as np
 DEFAULT_DURATION_S = 5.0
 DEFAULT_STATIONARY_TIMEOUT_S = 2.0
 OBSERVER_STOP_MIN_DYNAMICS = 0.15
+# Decoupled (velocity, acceleration, jerk) relative dynamics ratios to prevent
+# grasp-breakaway slip and FR3 joint-jerk (9000 rad/s^3) reflex faults.
+DEFAULT_ACCEL_TO_VEL_RATIO = 0.6
+DEFAULT_JERK_TO_VEL_RATIO = 0.35
+HOLDING_DYNAMICS_SCALE = 0.70
 
 
 class ObserverStop(InterruptedError):
@@ -163,6 +168,31 @@ def run_native(
             signal.signal(sig, previous)
 
 
+def make_relative_dynamics(
+    api: Any,
+    vel_factor: float,
+    *,
+    accel_factor: float | None = None,
+    jerk_factor: float | None = None,
+) -> Any:
+    """Build a Franky RelativeDynamicsFactor with decoupled vel/acc/jerk when supported."""
+    vel = float(vel_factor)
+    acc = (
+        vel * DEFAULT_ACCEL_TO_VEL_RATIO
+        if accel_factor is None
+        else float(accel_factor)
+    )
+    jerk = (
+        vel * DEFAULT_JERK_TO_VEL_RATIO
+        if jerk_factor is None
+        else float(jerk_factor)
+    )
+    try:
+        return api.RelativeDynamicsFactor(vel, acc, jerk)
+    except TypeError:
+        return api.RelativeDynamicsFactor(vel)
+
+
 def move_cartesian(
     arm: Any,
     command: np.ndarray,
@@ -170,13 +200,17 @@ def move_cartesian(
     check: Callable[[Any], None],
     *,
     motion_log: Path | None = None,
+    holding: bool = False,
 ) -> Any:
     """Execute one absolute controller-frame Cartesian trajectory."""
     api = arm._franky
-    motion_dynamics = dynamics_factor(duration_s)
-    dynamics = api.RelativeDynamicsFactor(motion_dynamics)
-    stop_dynamics = api.RelativeDynamicsFactor(
-        max(motion_dynamics, OBSERVER_STOP_MIN_DYNAMICS)
+    motion_vel = dynamics_factor(duration_s) * (
+        HOLDING_DYNAMICS_SCALE if holding else 1.0
+    )
+    dynamics = make_relative_dynamics(api, motion_vel)
+    stop_vel = max(motion_vel, OBSERVER_STOP_MIN_DYNAMICS)
+    stop_dynamics = make_relative_dynamics(
+        api, stop_vel, accel_factor=stop_vel, jerk_factor=stop_vel
     )
     motion = api.CartesianMotion(
         api.CartesianState(api.RobotPose(api.Affine(command))),

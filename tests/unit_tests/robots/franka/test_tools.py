@@ -652,6 +652,59 @@ def test_back_project_robust_window_recovers_holes_and_rejects_flying_pixels(
         # foreground cluster filter snaps to corn surface 0.55m instead of table 0.85m!
         res_edge = back_project(row=6, col=6, camera="wrist", state=state).data
         assert res_edge["depth_m"] == pytest.approx(0.55, abs=1e-4)
+        assert res_edge["depth_source"] == "window_5x5"
+    finally:
+        set_robot_config_path(None)
+
+
+def test_back_project_native_resolution_depth_and_plane_fallback(tmp_path: Path):
+    state = EnvState(tmp_path)
+    # 1) Native-resolution 40x40 depth mapped from 20x20 RGB with an all-zero hole
+    # on a black/transparent object -> falls back to calibrated tabletop ray intersection!
+    zero_depth = np.zeros((40, 40), dtype=np.float32)
+    with state.record_step(
+        state={"raw_base_state": {"tcp_pose": [0.5, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0]}}
+    ) as step:
+        state.save("wrist_depth.npy", zero_depth, step=step)
+        state.save(
+            "camera_meta.json",
+            {
+                "observation_camera_map": {"main": "wrist_cam"},
+                "cameras": {
+                    "wrist_cam": {
+                        "intrinsic_K": [[100, 0, 10], [0, 100, 10], [0, 0, 1]],
+                        "rgb_size": [20, 20],
+                    }
+                },
+            },
+            step=step,
+        )
+
+    config = tmp_path / "robot_config.yaml"
+    fixtures = Path(__file__).parent / "fixtures"
+    config.write_text(
+        "workspace:\n"
+        "  ee_pose_limit_min: [0.1, -0.5, 0.03, 3.0, -0.1, -1.0]\n"
+        "  ee_pose_limit_max: [1.0, 0.5, 0.6, 3.3, 0.1, 2.0]\n"
+        "perception:\n"
+        "  calibration:\n"
+        f"    external: {fixtures / 'fr3_external_apriltag_eye_on_base.yaml'}\n"
+        f"    wrist: {fixtures / 'fr3_wrist_apriltag_ee_eye_on_hand.yaml'}\n"
+    )
+    set_robot_config_path(config)
+    try:
+        res_plane = back_project(row=10, col=10, camera="wrist", state=state).data
+        assert "error" not in res_plane
+        assert res_plane["depth_source"] == "plane_fallback"
+        assert res_plane["point_base"][2] == pytest.approx(0.05, abs=1e-3)
+
+        # 2) Large 9x9 zero hole surrounded by valid native depth at 0.62m -> expanded window!
+        hole_depth = np.full((40, 40), 0.62, dtype=np.float32)
+        hole_depth[16:25, 16:25] = 0.0
+        state.save("wrist_depth.npy", hole_depth, step=0)
+        res_exp = back_project(row=10, col=10, camera="wrist", state=state).data
+        assert res_exp["depth_m"] == pytest.approx(0.62, abs=1e-4)
+        assert res_exp["depth_source"] == "expanded_window_11x11"
     finally:
         set_robot_config_path(None)
 

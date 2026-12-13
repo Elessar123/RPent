@@ -25,6 +25,8 @@ from typing import Any
 import numpy as np
 
 DEFAULT_DURATION_S = 5.0
+DEFAULT_STATIONARY_TIMEOUT_S = 2.0
+OBSERVER_STOP_MIN_DYNAMICS = 0.15
 
 
 class ObserverStop(InterruptedError):
@@ -83,10 +85,14 @@ def require_stationary(raw: Any, idle_mode: Any) -> None:
 
 
 def wait_for_stationary(
-    robot: Any, check: Callable[[Any], None], idle_mode: Any
+    robot: Any,
+    check: Callable[[Any], None],
+    idle_mode: Any,
+    *,
+    timeout_s: float = DEFAULT_STATIONARY_TIMEOUT_S,
 ) -> Any:
     """Confirm the measured endpoint before acknowledging the trajectory."""
-    deadline = time.monotonic() + 0.5
+    deadline = time.monotonic() + timeout_s
     while True:
         state = robot.state
         check(state)
@@ -95,7 +101,7 @@ def wait_for_stationary(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError(
-                f"FR3 is not idle after 0.5 s: "
+                f"FR3 is not idle after {timeout_s:g} s: "
                 f"mode={state.robot_mode}, dq_rad_s={list(state.dq)}"
             )
         time.sleep(min(0.01, remaining))
@@ -139,7 +145,12 @@ def run_native(
                         robot.stop()
                     robot.join_motion()
                 if isinstance(cause, ObserverStop):
-                    wait_for_stationary(robot, lambda _: None, idle_mode)
+                    wait_for_stationary(
+                        robot,
+                        lambda _: None,
+                        idle_mode,
+                        timeout_s=DEFAULT_STATIONARY_TIMEOUT_S,
+                    )
             except Exception as stop_error:
                 if isinstance(cause, ObserverStop):
                     raise RuntimeError(
@@ -162,7 +173,11 @@ def move_cartesian(
 ) -> Any:
     """Execute one absolute controller-frame Cartesian trajectory."""
     api = arm._franky
-    dynamics = api.RelativeDynamicsFactor(dynamics_factor(duration_s))
+    motion_dynamics = dynamics_factor(duration_s)
+    dynamics = api.RelativeDynamicsFactor(motion_dynamics)
+    stop_dynamics = api.RelativeDynamicsFactor(
+        max(motion_dynamics, OBSERVER_STOP_MIN_DYNAMICS)
+    )
     motion = api.CartesianMotion(
         api.CartesianState(api.RobotPose(api.Affine(command))),
         api.ReferenceType.Absolute,
@@ -175,7 +190,7 @@ def move_cartesian(
             motion,
             check_state,
             api.RobotMode.Idle,
-            observer_stop_motion=lambda: api.CartesianStopMotion(dynamics),
+            observer_stop_motion=lambda: api.CartesianStopMotion(stop_dynamics),
         )
 
     if motion_log is None:

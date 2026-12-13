@@ -497,6 +497,48 @@ def _pixel_correspondence(
     }
 
 
+_DEPTH_WINDOW_RADIUS = 2
+_DEPTH_BIMODAL_JUMP_M = 0.04
+_DEPTH_FOREGROUND_BAND_M = 0.03
+
+
+def _robust_window_depth(
+    depth: np.ndarray,
+    row: int,
+    col: int,
+    *,
+    radius: int = _DEPTH_WINDOW_RADIUS,
+    min_depth_m: float = 0.0,
+    max_depth_m: float = 10.0,
+) -> tuple[float, int]:
+    """Return a robust foreground-aware depth median from a ``(2*radius+1)^2`` patch.
+
+    Handles ToF/stereo zero holes and flying pixels at object silhouettes:
+    - Ignores non-finite, zero, and out-of-range pixels inside the patch.
+    - When a patch spans a depth discontinuity (>4 cm between p15 and p85, e.g.
+      an object rim over the table), selects the median of the foreground cluster
+      (requiring >=2 pixels so a single near flying pixel cannot dominate).
+    """
+    h, w = depth.shape
+    r0 = max(0, row - radius)
+    r1 = min(h, row + radius + 1)
+    c0 = max(0, col - radius)
+    c1 = min(w, col + radius + 1)
+    patch = np.asarray(depth[r0:r1, c0:c1], dtype=np.float64)
+    valid = patch[np.isfinite(patch) & (patch > min_depth_m) & (patch <= max_depth_m)]
+    if valid.size == 0:
+        raw_z = float(depth[row, col])
+        raise ValueError(f"invalid depth {raw_z:.4f}m in {2 * radius + 1}x{2 * radius + 1} window")
+    if valid.size >= 4:
+        p15 = float(np.percentile(valid, 15))
+        p85 = float(np.percentile(valid, 85))
+        if p85 - p15 > _DEPTH_BIMODAL_JUMP_M:
+            foreground = valid[valid <= p15 + _DEPTH_FOREGROUND_BAND_M]
+            if foreground.size >= 2:
+                return float(np.median(foreground)), int(valid.size)
+    return float(np.median(valid)), int(valid.size)
+
+
 def _project_view_to_base(
     *,
     meta: dict[str, Any],
@@ -536,11 +578,12 @@ def _project_view_to_base(
             raise ValueError(
                 f"pixel ({row},{col}) out of bounds for {camera_key} depth {h}x{w}"
             )
-        z = float(depth[int(row), int(col)])
-        if not np.isfinite(z) or z <= 0.0 or z > 10.0:
+        try:
+            z, valid_depth_pixels = _robust_window_depth(depth, int(row), int(col))
+        except ValueError as exc:
             raise ValueError(
-                f"invalid depth {z:.4f}m at {camera_key} pixel ({row},{col})"
-            )
+                f"{exc} at {camera_key} pixel ({row},{col})"
+            ) from exc
         pixel = np.array([float(col), float(row), 1.0], dtype=np.float64)
         if "native_size" in camera_meta:
             width, height = camera_meta["native_size"]
@@ -585,6 +628,7 @@ def _project_view_to_base(
             "camera_name": camera_name,
             "pixel": [int(row), int(col)],
             "depth_m": round(z, 5),
+            "depth_window_valid_pixels": valid_depth_pixels,
             "depth_path": str(depth_path),
             "point_camera": _round_vec(point_camera),
             "point_target": _round_vec(point_target[:3]),
